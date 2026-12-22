@@ -30,7 +30,7 @@ jobs:
 
       - name: Clone RVC model architecture & patch ONNX exporter
         run: |
-          git clone --depth 1 https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI.git rvc_repo
+          git clone --depth 1 --branch 2.2.231006 https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI.git rvc_repo
           python3 - << 'EOF'
           import os
           for rel in [
