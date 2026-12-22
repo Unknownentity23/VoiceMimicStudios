@@ -1,0 +1,205 @@
+name: Convert RVC PTH to ONNX
+
+on:
+  workflow_dispatch:
+    inputs:
+      model_url:
+        description: 'Direct link to .pth or .zip (Hugging Face, Voice-Models, or Google Drive)'
+        required: true
+        type: string
+      output_name:
+        description: 'Optional voice name (e.g. modi, obama) - leave blank for auto'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install PyTorch CPU & ONNX tools
+        run: |
+          pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir onnx onnxruntime onnxscript gdown numpy scipy
+
+      - name: Clone RVC model architecture & patch ONNX exporter
+        run: |
+          git clone --depth 1 https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI.git rvc_repo
+          python3 - << 'EOF'
+          import os
+          for rel in [
+              "infer/lib/infer_pack/models_onnx.py",
+              "infer/lib/infer_pack/modules.py",
+          ]:
+              p = os.path.join("rvc_repo", rel)
+              if os.path.exists(p):
+                  src = open(p, encoding="utf-8").read()
+                  patched = src.replace(
+                      "x = flow(x, x_mask, g=g, reverse=reverse)",
+                      "x = flow(x, x_mask, g=g, reverse=reverse)\n                if isinstance(x, tuple): x = x[0]"
+                  ).replace(
+                      "z = self.flow(z_p, x_mask, g=g, reverse=True)",
+                      "z = self.flow(z_p, x_mask, g=g, reverse=True)\n        if isinstance(z, tuple): z = z[0]"
+                  )
+                  open(p, "w", encoding="utf-8").write(patched)
+          EOF
+
+      - name: Download .pth & Convert to Android ONNX
+        env:
+          MODEL_URL: ${{ github.event.inputs.model_url }}
+          OUTPUT_NAME: ${{ github.event.inputs.output_name }}
+        run: |
+          python3 - << 'EOF'
+          import inspect, json, os, re, shutil, sys, urllib.request, zipfile
+          from urllib.parse import urlparse, unquote
+          import numpy as np
+          import onnx
+          import onnxruntime as ort
+          import torch
+
+          sys.path.insert(0, os.path.abspath("rvc_repo"))
+          from infer.lib.infer_pack.models_onnx import SynthesizerTrnMsNSFsidM
+
+          work_dir = "voice_input"
+          out_dir = "output_onnx"
+          os.makedirs(work_dir, exist_ok=True)
+          os.makedirs(out_dir, exist_ok=True)
+
+          url = os.environ["MODEL_URL"].strip()
+          if "huggingface.co" in url and "/blob/" in url:
+              url = url.replace("/blob/", "/resolve/")
+
+          if "drive.google.com" in url:
+              import gdown
+              dl_path = gdown.download(url, output=work_dir + "/", quiet=False, fuzzy=True)
+          else:
+              fname = os.path.basename(unquote(urlparse(url).path)) or "model.pth"
+              dl_path = os.path.join(work_dir, fname)
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              with urllib.request.urlopen(req) as resp, open(dl_path, "wb") as out_f:
+                  shutil.copyfileobj(resp, out_f)
+
+          if not dl_path or not os.path.exists(dl_path):
+              raise RuntimeError("Download failed - make sure the link is public and direct.")
+
+          def is_torch_zip(path):
+              if path.lower().endswith((".pth", ".pt", ".ckpt")):
+                  return True
+              try:
+                  with zipfile.ZipFile(path, "r") as zf:
+                      names = zf.namelist()
+                      if any(n.endswith("data.pkl") for n in names) and not any(n.lower().endswith(".pth") for n in names):
+                          return True
+              except Exception:
+                  pass
+              return False
+
+          if zipfile.is_zipfile(dl_path) and not is_torch_zip(dl_path):
+              ex_dir = os.path.join(work_dir, "extracted")
+              with zipfile.ZipFile(dl_path, "r") as zf:
+                  zf.extractall(ex_dir)
+              cands = []
+              for root, _, files in os.walk(ex_dir):
+                  for fn in files:
+                      if fn.lower().endswith(".pth") and not fn.startswith("._"):
+                          cands.append(os.path.join(root, fn))
+              if not cands:
+                  raise RuntimeError("No .pth file found inside ZIP archive.")
+              inf = [p for p in cands if not os.path.basename(p).startswith(("G_", "D_"))]
+              pth_path = sorted(inf if inf else cands, key=os.path.getsize)[0]
+          else:
+              pth_path = dl_path
+
+          print(f"Converting: {pth_path} ({os.path.getsize(pth_path)/1048576:.1f} MB)")
+          cpt = torch.load(pth_path, map_location="cpu", weights_only=False)
+          if "config" not in cpt or "weight" not in cpt:
+              raise RuntimeError("Missing config/weight keys - make sure this is an inference .pth, not a G_*.pth checkpoint.")
+
+          weight = cpt["weight"]
+          emb_channels = int(weight["enc_p.emb_phone.weight"].shape[1]) if "enc_p.emb_phone.weight" in weight else 768
+          version = "v2" if emb_channels == 768 else "v1"
+          has_f0 = bool(cpt.get("f0", 1))
+          if not has_f0:
+              raise RuntimeError("Non-F0 (pitchless) RVC model detected - please use a standard F0 RVC model.")
+
+          cpt["config"][-3] = weight["emb_g.weight"].shape[0]
+          sr_raw = cpt.get("sr", cpt["config"][-1])
+          sr = int(sr_raw.lower().replace("k", "000")) if isinstance(sr_raw, str) else int(sr_raw)
+          print(f"Model info -> {version} ({emb_channels}d), {sr} Hz, F0={has_f0}")
+
+          net_g = SynthesizerTrnMsNSFsidM(*cpt["config"], is_half=False, version=version)
+          net_g.load_state_dict(weight, strict=False)
+          net_g.eval()
+          try:
+              net_g.remove_weight_norm()
+          except Exception:
+              pass
+
+          t = 200
+          dummy = (
+              torch.rand(1, t, emb_channels, dtype=torch.float32),
+              torch.tensor([t], dtype=torch.int64),
+              torch.randint(5, 255, (1, t), dtype=torch.int64),
+              torch.rand(1, t, dtype=torch.float32) * 300.0 + 80.0,
+              torch.LongTensor([0]),
+              torch.rand(1, 192, t, dtype=torch.float32),
+          )
+
+          custom_name = os.environ.get("OUTPUT_NAME", "").strip()
+          base = custom_name if custom_name else os.path.splitext(os.path.basename(pth_path))[0]
+          safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", base).strip("_") or "voice_model"
+          out_onnx = os.path.join(out_dir, f"{safe}.onnx")
+
+          kwargs = dict(
+              input_names=["phone", "phone_lengths", "pitch", "pitchf", "ds", "rnd"],
+              output_names=["audio"],
+              dynamic_axes={"phone": [1], "pitch": [1], "pitchf": [1], "rnd": [2]},
+              do_constant_folding=True,
+              opset_version=17,
+          )
+          if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+              kwargs["dynamo"] = False
+
+          with torch.no_grad():
+              torch.onnx.export(net_g, dummy, out_onnx, **kwargs)
+
+          m = onnx.load(out_onnx)
+          meta_json = json.dumps({
+              "samplingRate": sr,
+              "f0": has_f0,
+              "embChannels": emb_channels,
+              "embedder": "contentvec" if emb_channels == 768 else "hubert_base",
+          })
+          prop = m.metadata_props.add()
+          prop.key = "metadata"
+          prop.value = meta_json
+          onnx.save(m, out_onnx)
+
+          sess = ort.InferenceSession(out_onnx, providers=["CPUExecutionProvider"])
+          for t_len in (100, 140):
+              res = sess.run(None, {
+                  "phone": np.random.randn(1, t_len, emb_channels).astype(np.float32),
+                  "phone_lengths": np.array([t_len], dtype=np.int64),
+                  "pitch": np.random.randint(5, 255, (1, t_len), dtype=np.int64),
+                  "pitchf": (np.random.rand(1, t_len) * 200.0 + 100.0).astype(np.float32),
+                  "ds": np.array([0], dtype=np.int64),
+                  "rnd": np.random.randn(1, 192, t_len).astype(np.float32),
+              })[0]
+              assert np.isfinite(res).all()
+              print(f"Verified T={t_len} -> {res.shape}")
+
+          print(f"DONE: {out_onnx} ({os.path.getsize(out_onnx)/1048576:.1f} MB)")
+          EOF
+
+      - name: Upload ONNX Model Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: converted-voice-onnx
+          path: output_onnx/*.onnx
+          
